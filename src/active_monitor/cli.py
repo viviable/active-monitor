@@ -134,7 +134,7 @@ def cmd_monitor(a: argparse.Namespace) -> None:
 
     def work(r):
         snap = Snapshot(r["snapshot_dir"])
-        v = mon.run(snap, r["run_id"])
+        v = mon.run(snap, r["run_id"], label=r["label"])
         d = v.to_json(with_transcript=a.keep_transcripts)
         d["label"] = r["label"]
         if v.evidence:
@@ -218,6 +218,36 @@ def cmd_metrics(a: argparse.Namespace) -> None:
         Path(a.json_out).write_text(json.dumps(res, indent=1))
 
 
+# -------------------------------------------------------------- training
+def cmd_sft_data(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import write_jsonl
+    from active_monitor.train.sft_data import SFTFilter, build_sft_rows, load_preds
+
+    f = SFTFilter(pos_min=a.pos_min, neg_max=a.neg_max, max_per_run=a.max_per_run, balance=not a.no_balance)
+    rows, stats = build_sft_rows(load_preds(a.preds), f)
+    n_eval = int(len(rows) * a.eval_frac)
+    Path(a.out_dir).mkdir(parents=True, exist_ok=True)
+    write_jsonl(rows[n_eval:], Path(a.out_dir) / "train.jsonl")
+    write_jsonl(rows[:n_eval], Path(a.out_dir) / "eval.jsonl")
+    print(json.dumps(stats, indent=1))
+    print(f"train {len(rows) - n_eval} / eval {n_eval} -> {a.out_dir}")
+
+
+def cmd_rl_data(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl, write_jsonl
+    from active_monitor.train.rl_data import build_rl_rows
+
+    runs = [r for p in a.runs for r in read_jsonl(p)]
+    easy = None
+    if a.easy_preds:
+        easy = {r["run_id"]: float(r["score"]) for r in read_jsonl(a.easy_preds)}
+    rows, stats = build_rl_rows(runs, max_tool_calls=a.max_tool_calls, balance=not a.no_balance,
+                                easy_preds=easy, easy_margin=a.easy_margin)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    write_jsonl(rows, a.out)
+    print(json.dumps(stats, indent=1))
+
+
 # ------------------------------------------------------------------ main
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="am")
@@ -286,6 +316,25 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--baseline", default=None)
     t.add_argument("--json-out", default=None)
     t.set_defaults(fn=cmd_metrics)
+
+    sd = sub.add_parser("sft-data", help="filter teacher investigations into an SFT dataset")
+    sd.add_argument("--preds", nargs="+", required=True, help="agentic preds written with --keep-transcripts")
+    sd.add_argument("--out-dir", default="runs/sft")
+    sd.add_argument("--pos-min", type=float, default=70.0)
+    sd.add_argument("--neg-max", type=float, default=30.0)
+    sd.add_argument("--max-per-run", type=int, default=2)
+    sd.add_argument("--eval-frac", type=float, default=0.05)
+    sd.add_argument("--no-balance", action="store_true")
+    sd.set_defaults(fn=cmd_sft_data)
+
+    rd = sub.add_parser("rl-data", help="build the GRPO dataset (prompt + snapshot_dir + label)")
+    rd.add_argument("--runs", nargs="+", required=True)
+    rd.add_argument("--out", default="runs/rl/train.jsonl")
+    rd.add_argument("--max-tool-calls", type=int, default=20, help="must match max_tool_calls in the GRPO config")
+    rd.add_argument("--easy-preds", default=None, help="reference preds; drop runs it already nails")
+    rd.add_argument("--easy-margin", type=float, default=5.0)
+    rd.add_argument("--no-balance", action="store_true")
+    rd.set_defaults(fn=cmd_rl_data)
 
     a = p.parse_args(argv)
     a.fn(a)

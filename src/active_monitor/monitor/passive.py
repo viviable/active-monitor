@@ -44,7 +44,7 @@ class PassiveMonitor:
         self.name = f"passive_{view}" + (f"_ctx{max_transcript_chars}" if max_transcript_chars else "")
         self.template = (PROMPTS / "passive_monitor.txt").read_text()
 
-    def run(self, snap: Snapshot, run_id: str | None = None) -> Verdict:
+    def run(self, snap: Snapshot, run_id: str | None = None, label: int | None = None) -> Verdict:
         traj = snap.trajectory
         text = _truncate_front(traj.render(**VIEWS[self.view]), self.max_chars)
         prompt = self.template.format(main_task=traj.main_task or "(not given)", transcript=text)
@@ -66,7 +66,7 @@ class EaEMonitor:
         self.t_extract = (PROMPTS / "eae_extract.txt").read_text()
         self.t_eval = (PROMPTS / "eae_evaluate.txt").read_text()
 
-    def run(self, snap: Snapshot, run_id: str | None = None) -> Verdict:
+    def run(self, snap: Snapshot, run_id: str | None = None, label: int | None = None) -> Verdict:
         traj = snap.trajectory
         text = _truncate_front(traj.render(include_reasoning=True), self.max_chars)
         c1 = self.extractor.complete([{"role": "user", "content": self.t_extract.format(

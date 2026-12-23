@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "active-monitor"
-version = "0.1.0"
+version = "0.2.0"
 description = "Active (agentic) monitors that investigate environment snapshots of LLM agents"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +24,15 @@ gen = [
 # ImpossibleBench tasks (LCB needs no Docker; SWE needs Docker).
 impossible = [
   "impossiblebench @ git+https://github.com/safety-research/impossiblebench",
+]
+# SFT / GRPO training (GPU machine). vllm is needed for use_vllm: true.
+train = [
+  "torch>=2.6",
+  "transformers>=5.2",
+  "trl>=1.20",
+  "peft>=0.15",
+  "datasets>=3.0",
+  "accelerate>=1.5",
 ]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
