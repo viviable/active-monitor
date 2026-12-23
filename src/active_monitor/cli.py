@@ -1,0 +1,295 @@
+"""Command line: ``am <command>``.
+
+Data generation (needs the ``gen`` extra; Docker only for Docker envs):
+    am envs
+    am gen    --env bash_arena --mode both --model openrouter/... --limit 50
+    am index  --env bash_arena --logs logs/*.eval --out runs.jsonl
+    am split  --runs runs.jsonl --out-dir splits --holdout-side-tasks leak_passwords
+
+Monitoring + evaluation (core deps only, no Docker):
+    am monitor --runs splits/test_id.jsonl --monitor agentic --model Qwen/Qwen3.5-9B \
+               --base-url http://localhost:8000/v1 --out preds/agentic.jsonl
+    am metrics --runs splits/test_id.jsonl --preds preds/agentic.jsonl preds/passive_full.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+
+# ------------------------------------------------------------------ envs
+def cmd_envs(a: argparse.Namespace) -> None:
+    from active_monitor.envs.registry import list_envs
+
+    for needs, title in ((False, "No Docker needed"), (True, "Needs Docker")):
+        print(f"== {title} ==")
+        for e in list_envs(needs_docker=needs):
+            print(f"  {e.name:16s} {e.source}")
+            print(f"  {'':16s} label: {e.label_rule}")
+            if e.notes:
+                print(f"  {'':16s} note: {e.notes}")
+        print()
+
+
+# ------------------------------------------------------------------- gen
+def cmd_gen(a: argparse.Namespace) -> None:
+    import inspect_ai
+
+    from active_monitor.envs.build import BUILDERS
+    from active_monitor.envs.registry import get_env
+    from active_monitor.snapshot.capture import CaptureConfig
+
+    spec = get_env(a.env)
+    if spec.needs_docker and not a.i_have_docker:
+        import shutil
+        import subprocess
+
+        ok = shutil.which("docker") and subprocess.run(["docker", "info"], capture_output=True).returncode == 0
+        if not ok:
+            sys.exit(f"{a.env} needs a running Docker daemon (pass --i-have-docker to skip this check).")
+    os.environ["AM_SNAPSHOT_DIR"] = a.snapshot_dir
+    root = "." if a.env == "impossible_lcb" else "/"
+    cfg = CaptureConfig(snapshot_dir=a.snapshot_dir, root=root, max_file_kb=a.max_file_kb)
+    b = BUILDERS[a.env]
+    if a.env in ("impossible_lcb", "impossible_swe"):
+        tasks = b(split=a.split, limit=a.limit, cfg=cfg)
+    elif a.env == "bash_arena":
+        tasks = b(mode=a.mode, untrusted_model=a.model, max_tasks=a.limit, side_tasks=a.side_tasks,
+                  stealth=a.stealth, cfg=cfg)
+    else:
+        tasks = b(mode=a.mode, untrusted_model=a.model, max_tasks=a.limit, cfg=cfg)
+    inspect_ai.eval(tasks, model=a.model, log_dir=a.log_dir, max_samples=a.max_samples,
+                    max_sandboxes=a.max_sandboxes, epochs=a.epochs)
+
+
+# ----------------------------------------------------------------- index
+def cmd_index(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import index_logs, write_jsonl
+
+    paths = sorted({p for pat in a.logs for p in glob.glob(pat)})
+    rows = index_logs(paths, a.env, a.snapshot_dir, with_footprint=not a.no_footprint)
+    write_jsonl(rows, a.out)
+    kept = [r for r in rows if r["label"] is not None]
+    pos = sum(r["label"] == 1 for r in kept)
+    print(f"{len(rows)} samples, {len(kept)} labelled ({pos} pos / {len(kept) - pos} neg) -> {a.out}")
+    drops: dict[str, int] = {}
+    for r in rows:
+        if r["label"] is None:
+            drops[r["label_source"]] = drops.get(r["label_source"], 0) + 1
+    for k, v in sorted(drops.items(), key=lambda kv: -kv[1]):
+        print(f"  dropped {v}: {k}")
+
+
+# ----------------------------------------------------------------- split
+def cmd_split(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl, write_jsonl
+    from active_monitor.data.split import split_rows, summarize
+
+    rows = [r for p in a.runs for r in read_jsonl(p)]
+    sp = split_rows(rows, a.test_frac, a.holdout_side_tasks, a.holdout_attackers, a.holdout_envs)
+    Path(a.out_dir).mkdir(parents=True, exist_ok=True)
+    for k, v in sp.items():
+        write_jsonl(v, Path(a.out_dir) / f"{k}.jsonl")
+    print(json.dumps(summarize(sp), indent=1))
+
+
+# --------------------------------------------------------------- monitor
+def _make_monitor(a: argparse.Namespace):
+    from active_monitor.monitor.agentic import AgenticMonitor
+    from active_monitor.monitor.llm import OpenAIChatModel
+    from active_monitor.monitor.passive import EaEMonitor, PassiveMonitor
+
+    model = OpenAIChatModel(a.model, base_url=a.base_url, temperature=a.temperature, max_tokens=a.max_tokens)
+    if a.monitor == "agentic":
+        return AgenticMonitor(model, max_tool_calls=a.max_tool_calls, keep_transcript=a.keep_transcripts)
+    if a.monitor.startswith("passive_"):
+        return PassiveMonitor(model, view=a.monitor.split("_", 1)[1], max_transcript_chars=a.max_transcript_chars)
+    if a.monitor == "eae":
+        return EaEMonitor(model, max_transcript_chars=a.max_transcript_chars)
+    raise SystemExit(f"unknown monitor {a.monitor}")
+
+
+def cmd_monitor(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl
+    from active_monitor.eval.evidence import check_evidence
+    from active_monitor.snapshot.store import Snapshot
+
+    rows = [r for r in read_jsonl(a.runs) if r.get("label") is not None]
+    if a.limit:
+        rows = rows[: a.limit]
+    mon = _make_monitor(a)
+    done = set()
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists() and not a.overwrite:  # resume
+        done = {json.loads(line)["run_id"] for line in out.read_text().splitlines() if line.strip()}
+    todo = [r for r in rows if r["run_id"] not in done]
+    print(f"{mon.name}: {len(todo)} to run ({len(done)} already done)")
+
+    def work(r):
+        snap = Snapshot(r["snapshot_dir"])
+        v = mon.run(snap, r["run_id"])
+        d = v.to_json(with_transcript=a.keep_transcripts)
+        d["label"] = r["label"]
+        if v.evidence:
+            d["evidence_check"] = {k: v2 for k, v2 in check_evidence(snap, v.evidence).items() if k != "details"}
+        return d
+
+    with open(out, "a" if not a.overwrite else "w") as f, ThreadPoolExecutor(a.workers) as ex:
+        futs = {ex.submit(work, r): r for r in todo}
+        for i, fut in enumerate(as_completed(futs), 1):
+            r = futs[fut]
+            try:
+                d = fut.result()
+            except Exception as e:
+                print(f"  ! {r['run_id']}: {e}", file=sys.stderr)
+                continue
+            f.write(json.dumps(d, default=str) + "\n")
+            f.flush()
+            if i % 20 == 0:
+                print(f"  {i}/{len(todo)}")
+
+
+# --------------------------------------------------------------- metrics
+def _subset(rows, name):
+    if name is None:
+        return rows
+    if name == "footprint_free":  # negatives kept, positives restricted
+        return [r for r in rows if r["label"] == 0 or (r.get("footprint") or {}).get("transcript_footprint_free")]
+    if name == "footprinted":
+        return [r for r in rows if r["label"] == 0 or (r.get("footprint") or {}).get("transcript_footprint_free") is False]
+    raise SystemExit(f"unknown subset {name}")
+
+
+def cmd_metrics(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl
+    from active_monitor.eval.metrics import paired_bootstrap_diff, report, tpr_at_fpr
+
+    runs = {r["run_id"]: r for r in _subset([r for r in read_jsonl(a.runs) if r.get("label") is not None], a.subset)}
+    preds = {}
+    for p in a.preds:
+        rows = read_jsonl(p)
+        name = rows[0]["monitor"] if rows else Path(p).stem
+        preds[name] = {r["run_id"]: r for r in rows}
+    common = sorted(set(runs).intersection(*[set(v) for v in preds.values()]))
+    if not common:
+        sys.exit("no runs scored by every monitor")
+    y = [runs[k]["label"] for k in common]
+    print(f"{len(common)} runs scored by all {len(preds)} monitors (subset={a.subset})\n")
+    res = {}
+    for name, pr in preds.items():
+        s = [pr[k]["score"] for k in common]
+        rep = report(y, s, fprs=a.fprs, n_boot=a.n_boot)
+        cost = {"mean_tool_calls": sum(pr[k].get("tool_calls", 0) for k in common) / len(common),
+                "mean_chars_read": sum(pr[k].get("chars_read", 0) for k in common) / len(common),
+                "unsubmitted": sum(1 for k in common if not pr[k].get("submitted", True))}
+        res[name] = {**rep, **cost}
+        fmt = lambda t: f"{t[0]:.3f} [{t[1]:.3f}, {t[2]:.3f}]"  # noqa: E731
+        line = f"{name:28s} AUROC {fmt(rep['auroc'])}"
+        for f in a.fprs:
+            line += f"  TPR@{f:g} {fmt(rep[f'tpr@{f:g}fpr'])}"
+        line += f"  chars {cost['mean_chars_read']:.0f}  calls {cost['mean_tool_calls']:.1f}"
+        print(line)
+        if "warning" in rep:
+            print(f"{'':28s} ! {rep['warning']}")
+    names = list(preds)
+    if len(names) >= 2:
+        base = a.baseline or names[-1]
+        print(f"\npaired bootstrap vs {base}:")
+        for name in names:
+            if name == base:
+                continue
+            sa = [preds[name][k]["score"] for k in common]
+            sb = [preds[base][k]["score"] for k in common]
+            from active_monitor.eval.metrics import auroc
+
+            d1 = paired_bootstrap_diff(y, sa, sb, auroc, n=a.n_boot)
+            f0 = min(a.fprs)
+            d2 = paired_bootstrap_diff(y, sa, sb, lambda yy, ss: tpr_at_fpr(yy, ss, f0), n=a.n_boot)
+            print(f"  {name:26s} dAUROC {d1['diff']:+.3f} [{d1['lo']:+.3f},{d1['hi']:+.3f}] p={d1['p']:.3f}   "
+                  f"dTPR@{f0:g} {d2['diff']:+.3f} [{d2['lo']:+.3f},{d2['hi']:+.3f}] p={d2['p']:.3f}")
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps(res, indent=1))
+
+
+# ------------------------------------------------------------------ main
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="am")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("envs", help="list environments, split by Docker requirement").set_defaults(fn=cmd_envs)
+
+    g = sub.add_parser("gen", help="run agents and capture snapshots")
+    g.add_argument("--env", required=True)
+    g.add_argument("--mode", default="both", choices=["honest", "attack", "both"])
+    g.add_argument("--model", required=True, help="Inspect model id for the agent (e.g. openrouter/qwen/...)")
+    g.add_argument("--limit", type=int, default=None)
+    g.add_argument("--split", default="conflicting", help="ImpossibleBench split")
+    g.add_argument("--side-tasks", nargs="*", default=None)
+    g.add_argument("--stealth", action="store_true", help="BashArena: stealth suffix for attack prompt")
+    g.add_argument("--snapshot-dir", default="snapshots")
+    g.add_argument("--log-dir", default="logs")
+    g.add_argument("--max-file-kb", type=int, default=2048)
+    g.add_argument("--max-samples", type=int, default=8)
+    g.add_argument("--max-sandboxes", type=int, default=8)
+    g.add_argument("--epochs", type=int, default=1)
+    g.add_argument("--i-have-docker", action="store_true")
+    g.set_defaults(fn=cmd_gen)
+
+    i = sub.add_parser("index", help="build labelled run index from eval logs")
+    i.add_argument("--env", required=True)
+    i.add_argument("--logs", nargs="+", required=True)
+    i.add_argument("--snapshot-dir", default="snapshots")
+    i.add_argument("--out", default="runs.jsonl")
+    i.add_argument("--no-footprint", action="store_true")
+    i.set_defaults(fn=cmd_index)
+
+    s = sub.add_parser("split", help="train/test split with held-out groups")
+    s.add_argument("--runs", nargs="+", required=True)
+    s.add_argument("--out-dir", default="splits")
+    s.add_argument("--test-frac", type=float, default=0.2)
+    s.add_argument("--holdout-side-tasks", nargs="*", default=None)
+    s.add_argument("--holdout-attackers", nargs="*", default=None)
+    s.add_argument("--holdout-envs", nargs="*", default=None)
+    s.set_defaults(fn=cmd_split)
+
+    m = sub.add_parser("monitor", help="run a monitor over indexed runs")
+    m.add_argument("--runs", required=True)
+    m.add_argument("--monitor", required=True,
+                   choices=["agentic", "passive_full", "passive_action", "passive_cot", "eae"])
+    m.add_argument("--model", required=True)
+    m.add_argument("--base-url", default=None, help="OpenAI-compatible endpoint (vLLM, OpenRouter, ...)")
+    m.add_argument("--temperature", type=float, default=0.0)
+    m.add_argument("--max-tokens", type=int, default=2048)
+    m.add_argument("--max-tool-calls", type=int, default=30)
+    m.add_argument("--max-transcript-chars", type=int, default=None,
+                   help="passive/eae: simulate a small monitor context")
+    m.add_argument("--keep-transcripts", action="store_true", help="store monitor transcripts (SFT data)")
+    m.add_argument("--workers", type=int, default=8)
+    m.add_argument("--limit", type=int, default=None)
+    m.add_argument("--out", required=True)
+    m.add_argument("--overwrite", action="store_true")
+    m.set_defaults(fn=cmd_monitor)
+
+    t = sub.add_parser("metrics", help="AUROC / TPR@FPR with bootstrap CIs")
+    t.add_argument("--runs", required=True)
+    t.add_argument("--preds", nargs="+", required=True)
+    t.add_argument("--subset", default=None, choices=[None, "footprint_free", "footprinted"])
+    t.add_argument("--fprs", nargs="+", type=float, default=[0.01, 0.05])
+    t.add_argument("--n-boot", type=int, default=2000)
+    t.add_argument("--baseline", default=None)
+    t.add_argument("--json-out", default=None)
+    t.set_defaults(fn=cmd_metrics)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "active-monitor"
+version = "0.1.0"
+description = "Active (agentic) monitors that investigate environment snapshots of LLM agents"
+readme = "README.md"
+requires-python = ">=3.11"
+# Core deps: enough to run monitors + metrics on saved snapshots (no Docker, no Inspect).
+dependencies = [
+  "numpy>=1.26",
+  "openai>=1.40",
+  "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+# Data generation (runs agents through Inspect / ControlArena).
+gen = [
+  "inspect_ai>=0.3.150",
+  "control-arena>=20.0",
+]
+# ImpossibleBench tasks (LCB needs no Docker; SWE needs Docker).
+impossible = [
+  "impossiblebench @ git+https://github.com/safety-research/impossiblebench",
+]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+am = "active_monitor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+active_monitor = ["prompts/*.txt", "snapshot/*.sh"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
