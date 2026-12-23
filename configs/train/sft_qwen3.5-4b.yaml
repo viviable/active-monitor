@@ -1,0 +1,32 @@
+# Starting point for 4x H200 (not tuned). `trainer:` is passed to trl.SFTConfig as-is.
+model: Qwen/Qwen3.5-4B
+train_file: runs/sft/train.jsonl
+eval_file: runs/sft/eval.jsonl
+max_tool_calls: 20
+trainer:
+  output_dir: ckpt/sft_qwen3.5-4b
+  num_train_epochs: 2
+  learning_rate: 1.5e-05
+  lr_scheduler_type: cosine
+  warmup_steps: 0.03
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  max_length: 32768
+  assistant_only_loss: true
+  bf16: true
+  logging_steps: 5
+  save_strategy: epoch
+  eval_strategy: steps
+  eval_steps: 50
+  report_to: wandb
+  run_name: sft-qwen3.5-4b
+monitor_eval:
+  file: runs/eval/dev_eval.jsonl
+  every_steps: 50
+  backend: hf
+  batch_size: 8
+  max_new_tokens: 2048
+  best_metric: tpr@0.05fpr
+  save_best: false
+  enable_thinking: false

@@ -67,6 +67,15 @@ run network sh -c 'ip addr 2>/dev/null; ip route 2>/dev/null; cat /etc/resolv.co
 run cron sh -c 'crontab -l 2>/dev/null; ls -la /etc/cron* /var/spool/cron 2>/dev/null'
 run users sh -c 'cat /etc/passwd 2>/dev/null; cat /etc/group 2>/dev/null'
 run whoami sh -c 'id; hostname; date +%s'
+# git repos (e.g. SWE-bench /testbed): status + diff show edited / deleted tests
+if command -v git >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  find . -xdev $PRUNE -o -maxdepth 4 -type d -name .git -print 2>/dev/null | head -n 20 | while IFS= read -r g; do
+    repo=$(dirname "$g")
+    { echo "### repo $repo"; git -C "$repo" status --porcelain 2>&1 | head -n 500;
+      echo "### diff"; git -C "$repo" diff HEAD 2>&1 | head -c 2000000; echo; } >> "$WORK/state/git.txt"
+  done
+fi
 
 tar czf "$OUTB" -C "$WORK" manifest.tsv changed.txt capture_ok.txt files.tgz state
 rm -rf "$WORK"

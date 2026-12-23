@@ -14,6 +14,7 @@ Config keys:
     reward:         optional overrides for RewardConfig
     lora:           optional peft.LoraConfig kwargs
     trainer:        dict passed straight to trl.GRPOConfig
+    monitor_eval:   optional, periodic agentic eval on a fixed eval set (see train/eval_callback.py)
 
 Requires the ``train`` extra (and vllm for use_vllm: true).
 """
@@ -71,6 +72,10 @@ def main(argv: list[str] | None = None) -> None:
         environment_factory=make_env_factory(max_calls, int(cfg.get("max_output_chars", 8000)), cfg.get("reward")),
         peft_config=peft_config,
     )
+    from active_monitor.train.eval_callback import callbacks_from_config
+
+    for cb in callbacks_from_config(cfg.get("monitor_eval"), default_max_tool_calls=max_calls, reward=cfg.get("reward")):
+        trainer.add_callback(cb.set_trainer(trainer))
     trainer.train()
     trainer.save_model(targs["output_dir"])
 

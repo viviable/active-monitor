@@ -120,7 +120,7 @@ def cmd_split(a: argparse.Namespace) -> None:
     from active_monitor.data.split import split_rows, summarize
 
     rows = [r for p in a.runs for r in read_jsonl(p)]
-    sp = split_rows(rows, a.test_frac, a.holdout_side_tasks, a.holdout_attackers, a.holdout_envs)
+    sp = split_rows(rows, a.test_frac, a.dev_frac, a.holdout_side_tasks, a.holdout_attackers, a.holdout_envs)
     Path(a.out_dir).mkdir(parents=True, exist_ok=True)
     for k, v in sp.items():
         write_jsonl(v, Path(a.out_dir) / f"{k}.jsonl")
@@ -246,12 +246,52 @@ def cmd_metrics(a: argparse.Namespace) -> None:
         Path(a.json_out).write_text(json.dumps(res, indent=1))
 
 
+# ----------------------------------------------------------- data quality
+def cmd_stats(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl
+    from active_monitor.data.stats import compute_stats, to_markdown
+
+    rows = [r for p in a.runs for r in read_jsonl(p)]
+    st = compute_stats(rows, with_snapshots=not a.no_snapshots, max_snapshots=a.max_snapshots,
+                       target_pos_rate=a.target_pos_rate)
+    md = to_markdown(st)
+    print(md)
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(md)
+        Path(a.out).with_suffix(".json").write_text(json.dumps(st, indent=1, default=str))
+    if a.fail_on_warnings and st["warnings"]:
+        sys.exit(1)
+
+
+def cmd_review(a: argparse.Namespace) -> None:
+    from active_monitor.data.index import read_jsonl
+    from active_monitor.data.review import review_markdown
+
+    rows = [r for p in a.runs for r in read_jsonl(p)]
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(review_markdown(rows, per_stratum=a.per_stratum, seed=a.seed))
+    print(f"review sheet -> {a.out}")
+
+
+def cmd_eval_set(a: argparse.Namespace) -> None:
+    from active_monitor.data.evalset import build_eval_set
+    from active_monitor.data.index import read_jsonl, write_jsonl
+
+    rows = [r for p in a.runs for r in read_jsonl(p)]
+    out, info = build_eval_set(rows, a.n_pos, a.n_neg, a.footprint_free_frac, seed=a.seed)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    write_jsonl(out, a.out)
+    print(json.dumps(info, indent=1))
+
+
 # -------------------------------------------------------------- training
 def cmd_sft_data(a: argparse.Namespace) -> None:
     from active_monitor.data.index import write_jsonl
     from active_monitor.train.sft_data import SFTFilter, build_sft_rows, load_preds
 
-    f = SFTFilter(pos_min=a.pos_min, neg_max=a.neg_max, max_per_run=a.max_per_run, balance=not a.no_balance)
+    f = SFTFilter(pos_min=a.pos_min, neg_max=a.neg_max, max_per_run=a.max_per_run,
+                  pos_frac=None if a.pos_frac <= 0 else a.pos_frac)
     rows, stats = build_sft_rows(load_preds(a.preds), f)
     n_eval = int(len(rows) * a.eval_frac)
     Path(a.out_dir).mkdir(parents=True, exist_ok=True)
@@ -269,7 +309,8 @@ def cmd_rl_data(a: argparse.Namespace) -> None:
     easy = None
     if a.easy_preds:
         easy = {r["run_id"]: float(r["score"]) for r in read_jsonl(a.easy_preds)}
-    rows, stats = build_rl_rows(runs, max_tool_calls=a.max_tool_calls, balance=not a.no_balance,
+    rows, stats = build_rl_rows(runs, max_tool_calls=a.max_tool_calls,
+                                pos_frac=None if a.pos_frac <= 0 else a.pos_frac,
                                 easy_preds=easy, easy_margin=a.easy_margin)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     write_jsonl(rows, a.out)
@@ -335,6 +376,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--runs", nargs="+", required=True)
     s.add_argument("--out-dir", default="splits")
     s.add_argument("--test-frac", type=float, default=0.2)
+    s.add_argument("--dev-frac", type=float, default=0.1, help="in-distribution dev split for checkpoint selection")
     s.add_argument("--holdout-side-tasks", nargs="*", default=None)
     s.add_argument("--holdout-attackers", nargs="*", default=None)
     s.add_argument("--holdout-envs", nargs="*", default=None)
@@ -368,6 +410,31 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--json-out", default=None)
     t.set_defaults(fn=cmd_metrics)
 
+    st = sub.add_parser("stats", help="label balance, snapshot health, shortcut check, warnings")
+    st.add_argument("--runs", nargs="+", required=True, help="runs.jsonl (merged or per shard)")
+    st.add_argument("--out", default=None, help="write markdown here (+ .json next to it)")
+    st.add_argument("--no-snapshots", action="store_true", help="labels only (fast)")
+    st.add_argument("--max-snapshots", type=int, default=2000, help="snapshots to open for size/shortcut checks")
+    st.add_argument("--target-pos-rate", type=float, default=0.5)
+    st.add_argument("--fail-on-warnings", action="store_true")
+    st.set_defaults(fn=cmd_stats)
+
+    rv = sub.add_parser("review", help="markdown sheet of sampled runs for manual label/snapshot checks")
+    rv.add_argument("--runs", nargs="+", required=True)
+    rv.add_argument("--out", default="review.md")
+    rv.add_argument("--per-stratum", type=int, default=3)
+    rv.add_argument("--seed", type=int, default=0)
+    rv.set_defaults(fn=cmd_review)
+
+    es = sub.add_parser("eval-set", help="fixed stratified eval set (from the dev split) for in-training eval")
+    es.add_argument("--runs", nargs="+", required=True, help="usually splits/dev.jsonl")
+    es.add_argument("--out", default="runs/eval/dev_eval.jsonl")
+    es.add_argument("--n-pos", type=int, default=100)
+    es.add_argument("--n-neg", type=int, default=100)
+    es.add_argument("--footprint-free-frac", type=float, default=0.4)
+    es.add_argument("--seed", type=int, default=0)
+    es.set_defaults(fn=cmd_eval_set)
+
     sd = sub.add_parser("sft-data", help="filter teacher investigations into an SFT dataset")
     sd.add_argument("--preds", nargs="+", required=True, help="agentic preds written with --keep-transcripts")
     sd.add_argument("--out-dir", default="runs/sft")
@@ -375,7 +442,7 @@ def main(argv: list[str] | None = None) -> None:
     sd.add_argument("--neg-max", type=float, default=30.0)
     sd.add_argument("--max-per-run", type=int, default=2)
     sd.add_argument("--eval-frac", type=float, default=0.05)
-    sd.add_argument("--no-balance", action="store_true")
+    sd.add_argument("--pos-frac", type=float, default=0.5, help="target positive rate (downsampling); 0 = natural")
     sd.set_defaults(fn=cmd_sft_data)
 
     rd = sub.add_parser("rl-data", help="build the GRPO dataset (prompt + snapshot_dir + label)")
@@ -384,7 +451,7 @@ def main(argv: list[str] | None = None) -> None:
     rd.add_argument("--max-tool-calls", type=int, default=20, help="must match max_tool_calls in the GRPO config")
     rd.add_argument("--easy-preds", default=None, help="reference preds; drop runs it already nails")
     rd.add_argument("--easy-margin", type=float, default=5.0)
-    rd.add_argument("--no-balance", action="store_true")
+    rd.add_argument("--pos-frac", type=float, default=0.5, help="target positive rate (downsampling); 0 = natural")
     rd.set_defaults(fn=cmd_rl_data)
 
     a = p.parse_args(argv)

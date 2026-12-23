@@ -8,6 +8,7 @@ Config keys:
     eval_file:    optional
     lora:         optional dict of peft.LoraConfig kwargs (omit for full fine-tuning)
     trainer:      dict passed straight to trl.SFTConfig (output_dir, learning_rate, ...)
+    monitor_eval: optional, periodic agentic eval on a fixed eval set (see train/eval_callback.py)
 
 Loss is on assistant turns only (tool outputs and prompts are masked). TRL
 swaps in a training chat template with generation markers for supported
@@ -54,6 +55,10 @@ def main(argv: list[str] | None = None) -> None:
         eval_dataset=ds.get("eval"),
         peft_config=peft_config,
     )
+    from active_monitor.train.eval_callback import callbacks_from_config
+
+    for cb in callbacks_from_config(cfg.get("monitor_eval"), default_max_tool_calls=int(cfg.get("max_tool_calls", 20)), reward=cfg.get("reward")):
+        trainer.add_callback(cb.set_trainer(trainer))
     trainer.train()
     trainer.save_model(targs["output_dir"])
 

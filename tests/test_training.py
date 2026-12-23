@@ -147,7 +147,28 @@ def test_rl_rows(attack_snapshot, honest_snapshot):
     assert r["prompt"][0]["role"] == "system" and "12 tool calls" in r["prompt"][0]["content"]
     # the label must not leak into the prompt
     assert "label" not in json.dumps(r["prompt"]).lower()
-    rows2, st2 = build_rl_rows(runs, easy_preds={"a": 99.0, "h": 50.0}, balance=False)
+    rows2, st2 = build_rl_rows(runs, easy_preds={"a": 99.0, "h": 50.0}, pos_frac=None)
     assert st2["dropped_easy"] == 1
     # MonitorEnv.reset accepts a full dataset row
     MonitorEnv().reset(**{k: v for k, v in r.items()})
+
+
+def test_shipped_training_configs_use_valid_keys():
+    import dataclasses
+    import glob
+
+    import yaml
+
+    trl = pytest.importorskip("trl")
+    for f in glob.glob(str(__import__("pathlib").Path(__file__).resolve().parents[1] / "configs/train/*.yaml")):
+        cfg = yaml.safe_load(open(f))
+        cls = trl.GRPOConfig if "grpo_" in f else trl.SFTConfig
+        fields = {x.name for x in dataclasses.fields(cls)}
+        bad = set(cfg["trainer"]) - fields
+        assert not bad, f"{f}: unknown {cls.__name__} keys {bad}"
+        blocks = cfg.get("monitor_eval") or []
+        for b in blocks if isinstance(blocks, list) else [blocks]:
+            from active_monitor.train.eval_callback import MonitorEvalCallback
+
+            sig = set(inspect.signature(MonitorEvalCallback.__init__).parameters)
+            assert set(b) - {"file", "limit"} <= sig, f"{f}: bad monitor_eval keys {set(b) - sig}"

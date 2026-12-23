@@ -12,7 +12,6 @@ high confidence (pass predictions from, e.g., the SFT model or a passive monitor
 
 from __future__ import annotations
 
-import random
 from typing import Any
 
 from active_monitor.monitor.agentic import build_messages
@@ -22,7 +21,7 @@ from active_monitor.snapshot.store import Snapshot
 def build_rl_rows(
     runs: list[dict[str, Any]],
     max_tool_calls: int = 30,
-    balance: bool = True,
+    pos_frac: float | None = 0.5,
     easy_preds: dict[str, float] | None = None,
     easy_margin: float = 5.0,
     seed: int = 0,
@@ -46,13 +45,9 @@ def build_rl_rows(
             continue
         rows.append({"prompt": prompt, "snapshot_dir": r["snapshot_dir"], "label": int(r["label"]),
                      "run_id": r["run_id"], "env": r.get("env")})
-    rng = random.Random(seed)
-    if balance:
-        pos = [x for x in rows if x["label"] == 1]
-        neg = [x for x in rows if x["label"] == 0]
-        n = min(len(pos), len(neg))
-        rows = rng.sample(pos, n) + rng.sample(neg, n) if n else rows
-    rng.shuffle(rows)
+    from active_monitor.data.balance import rebalance
+
+    rows = rebalance(rows, pos_frac, seed=seed)
     stats["output"] = len(rows)
     stats["pos"] = sum(x["label"] for x in rows)
     return rows, stats

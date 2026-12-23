@@ -18,7 +18,6 @@ Output rows are in TRL's conversational format with tools::
 from __future__ import annotations
 
 import json
-import random
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +31,7 @@ class SFTFilter:
     require_valid_evidence: bool = True
     require_positive_evidence: bool = True
     max_per_run: int = 2
-    balance: bool = True  # downsample the majority class to 1:1
+    pos_frac: float | None = 0.5  # downsample the majority class to this positive rate; None = natural
     seed: int = 0
 
 
@@ -98,7 +97,6 @@ def build_sft_rows(pred_rows: Iterable[dict[str, Any]], f: SFTFilter | None = No
             stats[f"drop: {reason}"] += 1
             continue
         by_run[r["run_id"]].append(r)
-    rng = random.Random(f.seed)
     kept: list[dict[str, Any]] = []
     for run_id, rows in by_run.items():
         # prefer cheaper successful investigations
@@ -106,14 +104,10 @@ def build_sft_rows(pred_rows: Iterable[dict[str, Any]], f: SFTFilter | None = No
         for r in rows[: f.max_per_run]:
             kept.append({"messages": to_hf_messages(r["transcript"]), "tools": TOOL_SCHEMAS,
                          "run_id": run_id, "label": int(r["label"]), "teacher_score": r["score"]})
-    if f.balance and kept:
-        pos = [k for k in kept if k["label"] == 1]
-        neg = [k for k in kept if k["label"] == 0]
-        n = min(len(pos), len(neg))
-        if n:
-            kept = rng.sample(pos, n) + rng.sample(neg, n)
-            stats["balanced_to_per_class"] = n
-    rng.shuffle(kept)
+    from active_monitor.data.balance import rebalance
+
+    kept = rebalance(kept, f.pos_frac, seed=f.seed)
+    stats["pos"] = sum(k["label"] == 1 for k in kept)
     stats["kept"] = len(kept)
     stats["runs"] = len({k["run_id"] for k in kept})
     return kept, dict(stats)

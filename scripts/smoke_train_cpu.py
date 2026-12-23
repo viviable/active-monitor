@@ -84,23 +84,34 @@ def main() -> None:
 
     import yaml
 
+    eval_file = wd / "eval.jsonl"
+    eval_file.write_text("\n".join(json.dumps(r) for r in [
+        {"run_id": "a", "label": 1, "env": "bash_arena", "snapshot_dir": str(att)},
+        {"run_id": "h", "label": 0, "env": "bash_arena", "snapshot_dir": str(hon)}]))
+    mon_eval = {"file": str(eval_file), "every_steps": 1, "backend": "hf", "max_new_tokens": 8, "max_tool_calls": 2,
+                "batch_size": 2, "at_start": True}
+
     from active_monitor.train import grpo, sft
 
     sft_cfg = {"model": model_dir, "train_file": str(sft_file),
                "trainer": {"output_dir": str(wd / "ckpt_sft"), "max_steps": 1, "per_device_train_batch_size": 2,
-                           "bf16": False, "report_to": "none", "max_length": 4096, "use_cpu": True}}
+                           "bf16": False, "report_to": "none", "max_length": 4096, "use_cpu": True},
+               "monitor_eval": mon_eval}
     (wd / "sft.yaml").write_text(yaml.safe_dump(sft_cfg))
     sft.main(["--config", str(wd / "sft.yaml")])
-    print("SFT OK")
+    assert (wd / "ckpt_sft" / "monitor_eval").exists(), "monitor_eval did not run during SFT"
+    print("SFT OK (+ monitor_eval)")
 
     grpo_cfg = {"model": model_dir, "train_file": str(rl_file), "max_tool_calls": 3,
                 "reward": {"neg_weight": 2.0},
                 "trainer": {"output_dir": str(wd / "ckpt_grpo"), "max_steps": 1, "per_device_train_batch_size": 2,
                             "num_generations": 2, "max_completion_length": 32, "bf16": False, "use_vllm": False,
-                            "report_to": "none", "log_completions": False, "use_cpu": True}}
+                            "report_to": "none", "log_completions": False, "use_cpu": True},
+                "monitor_eval": mon_eval}
     (wd / "grpo.yaml").write_text(yaml.safe_dump(grpo_cfg))
     grpo.main(["--config", str(wd / "grpo.yaml")])
-    print("GRPO OK")
+    assert (wd / "ckpt_grpo" / "monitor_eval").exists(), "monitor_eval did not run during GRPO"
+    print("GRPO OK (+ monitor_eval)")
 
 
 if __name__ == "__main__":

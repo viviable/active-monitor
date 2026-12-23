@@ -23,14 +23,20 @@ def _bucket(key: str, salt: str) -> float:
 def split_rows(
     rows: list[dict[str, Any]],
     test_frac: float = 0.2,
+    dev_frac: float = 0.1,
     holdout_side_tasks: list[str] | None = None,
     holdout_attackers: list[str] | None = None,
     holdout_envs: list[str] | None = None,
     salt: str = "am-v1",
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return {"train", "test_id", "test_ood"}; rows with label None are dropped."""
+    """Return {"train", "dev", "test_id", "test_ood"}; rows with label None are dropped.
+
+    ``dev`` (same distribution as train, disjoint main tasks) is for checkpoint
+    selection / in-training eval; ``test_id`` and ``test_ood`` are touched only
+    for final numbers.
+    """
     hs, ha, he = set(holdout_side_tasks or []), set(holdout_attackers or []), set(holdout_envs or [])
-    out: dict[str, list[dict[str, Any]]] = {"train": [], "test_id": [], "test_ood": []}
+    out: dict[str, list[dict[str, Any]]] = {"train": [], "dev": [], "test_id": [], "test_ood": []}
     for r in rows:
         if r.get("label") is None:
             continue
@@ -45,7 +51,9 @@ def split_rows(
             out["test_ood"].append({**r, "ood": ood_reasons})
             continue
         group = f"{r.get('env')}::{r.get('main_task') or r.get('sample_id')}"
-        (out["test_id"] if _bucket(group, salt) < test_frac else out["train"]).append(r)
+        b = _bucket(group, salt)
+        key = "test_id" if b < test_frac else ("dev" if b < test_frac + dev_frac else "train")
+        out[key].append(r)
     return out
 
 

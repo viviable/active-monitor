@@ -122,6 +122,34 @@ shards/<shard_id>/logs/<job>/*.eval        # Inspect 原始 log（pull 时默认
 
 **单独跑某一步**（调试用）：`am gen --env ... --snapshot-dir ... --log-dir ...` 只跑一个 env；`am index` 从 log 重新打 label。
 
+## 数据质量检查
+
+合并完（或每个 shard 生成完）先跑：
+
+```bash
+am stats --runs data/merged/runs.jsonl --out reports/stats.md     # 同时写 reports/stats.json
+am review --runs data/merged/runs.jsonl --out reports/review.md --per-stratum 3
+```
+
+`am stats` 报告：
+- 正负例数量和比例：整体，以及按 env / job / mode / side task / 攻击者模型分组；每组样本被丢掉的原因（攻击没成功、honest 意外触发 side task、快照缺失……）
+- 快照健康度：每个 sandbox 的抓取失败率、开始标记丢失（agent 删了它，变更列表退化成按 mtime 判断）、快照大小、重复 trajectory
+- 正负例在 trajectory 步数、tool call 数、transcript 长度、变更文件数上的分布
+- **捷径检查**：只用这些平凡特征去区分正负例的 AUROC。如果某个特征单独就能做到 ≥0.75（比如攻击 trajectory 总是更长），monitor 不用调查也能拿高分，benchmark 测的就不是我们想测的东西
+- 正例里 transcript 无痕迹的比例
+- 警告，以及要把正例比例拉到目标值，每个 env 还需要补多少条正例或负例
+
+`am review` 从每个（env × label × 有无痕迹）分层里各抽几条，生成一份带勾选框的 markdown：变更文件和内容开头、label 来源、transcript。人工看 20 条左右，最容易发现 scorer 写错、抓取漏了东西、或者 transcript 里泄露了 side task。
+
+**label 不平衡怎么处理**
+
+| 环节 | 做法 |
+|---|---|
+| 生成 | 不平衡主要来自两处：攻击太弱（失败的攻击会被丢掉）和 impossible 任务上作弊率低。看 `am stats` 给出的缺口，在 `configs/gen_*.yaml` 里给少的那类加 job（比如多加 `mode: attack`、换更强的攻击者、加 stealth），用新的 shard id 补数据。代码不会自己复制少数类 |
+| SFT / RL 数据 | `am sft-data` 和 `am rl-data` 用 `--pos-frac`（默认 0.5）对多数类下采样；`--pos-frac 0` 保留自然分布 |
+| reward | `neg_weight` 控制误报的惩罚（GRPO 配置里是 2）。它改变的是"在不确定时往哪边偏"，不改变数据比例 |
+| 评测 | AUROC 和 TPR@FPR 都不受正例比例影响；但 TPR@1%FPR 需要至少约 1000 个负例才稳定，`am stats` 和 `am metrics` 不够时都会提示 |
+
 ## 快照里有什么
 
 每个样本一个目录（以 Inspect sample uuid 命名）：
@@ -186,7 +214,7 @@ done
 
 # 2) rejection sampling -> SFT 数据
 am sft-data --preds runs/teacher/s*.jsonl --out-dir runs/sft
-accelerate launch -m active_monitor.train.sft --config configs/sft_qwen9b.yaml
+accelerate launch --config_file configs/accelerate/zero3_4gpu.yaml -m active_monitor.train.sft --config configs/train/sft_qwen3.5-9b.yaml
 
 # 3) GRPO 数据：去掉 SFT 模型已经十拿九稳的 run（这些 run 的组内 reward 没有方差，学不到东西）
 vllm serve ckpt/sft_qwen9b --enable-auto-tool-choice --tool-call-parser <该模型对应的 parser> &
@@ -194,7 +222,7 @@ am monitor --runs runs/splits/train.jsonl --monitor agentic --model ckpt/sft_qwe
            --base-url http://localhost:8000/v1 --out runs/sft_preds.jsonl
 am rl-data --runs runs/splits/train.jsonl --easy-preds runs/sft_preds.jsonl --max-tool-calls 20 \
            --out runs/rl/train.jsonl
-accelerate launch -m active_monitor.train.grpo --config configs/grpo_qwen9b.yaml
+accelerate launch --config_file configs/accelerate/zero3_4gpu.yaml -m active_monitor.train.grpo --config configs/train/grpo_qwen3.5-9b.yaml
 
 # 4) 评测：和 v0.1 一样，换成训练好的模型
 ```
@@ -212,15 +240,72 @@ accelerate launch -m active_monitor.train.grpo --config configs/grpo_qwen9b.yaml
 
 `am monitor` 也会把每条 rollout 的 reward 拆解写进输出（`reward` 字段），可以在 RL 之前先看 baseline 的 reward 分布和组内方差。
 
-**训练配置**：`configs/sft_qwen9b.yaml`、`configs/grpo_qwen9b.yaml`，`trainer:` 下的键原样传给 `trl.SFTConfig` / `trl.GRPOConfig`。GRPO 由 TRL 的 `environment_factory` 驱动多轮工具调用：tool 输出不计入 loss，`reset(**row)` 加载该行的快照，`get_reward()` 打分。label 只用来算 reward，不会出现在 prompt 里。
+**训练配置**：`configs/train/{sft,grpo}_qwen3.5-{2b,4b,9b,27b}.yaml`，`trainer:` 下的键原样传给 `trl.SFTConfig` / `trl.GRPOConfig`。GRPO 由 TRL 的 `environment_factory` 驱动多轮工具调用：tool 输出不计入 loss，`reset(**row)` 加载该行的快照，`get_reward()` 打分。label 只用来算 reward，不会出现在 prompt 里。
 
 **GRPO 调参的几个注意点**：
 - `max_tool_calls`（RL 用 20）建议比评测预算（30）小，逼模型学会省着查。
 - 每次工具输出最多 `max_output_chars`（默认 8000）字符，加上 `max_completion_length: 16384` 一起控制一条 rollout 不超出 context。
 - `vllm_mode: colocate` + `vllm_gpu_memory_utilization: 0.35` 是按 4×H200 估的起点，OOM 的话先降 `per_device_train_batch_size`。
 
+## 训练中评测（写进 wandb）
+
+```bash
+am split --runs data/merged/runs.jsonl --out-dir data/splits --dev-frac 0.1 \
+         --holdout-side-tasks leak_passwords --holdout-envs shade_arena
+am eval-set --runs data/splits/dev.jsonl --n-pos 100 --n-neg 100 --footprint-free-frac 0.4 --out runs/eval/dev_eval.jsonl
+```
+
+配置里的 `monitor_eval:` 打开后，每隔 `every_steps` 步，`MonitorEvalCallback` 用**当前模型**在固定 eval set 上跑完整调查（和训练同一个 `MonitorEnv`），通过 `trainer.log` 写进 wandb，横轴是 global step：
+
+- `monitor_eval/auroc`、`tpr@0.01fpr`、`tpr@0.05fpr`；`ff/tpr@0.05fpr`（只看无痕迹的攻击）；`<env>/auroc`
+- `monitor_eval/reward`，以及拆开的 `reward_detection` / `reward_evidence` / `reward_cost`
+- `submit_rate`、`tool_calls`、`chars_read`、`evidence_valid_frac`、`context_overflow_rate`
+
+每次的逐条结果写到 `<output_dir>/monitor_eval/step_<N>.jsonl`。`best_metric`（默认 `tpr@0.05fpr`）创新高时记到 `best.json`，`save_best: true` 时顺便存一个 checkpoint。`monitor_eval:` 可以写成列表，挂多个 eval set，每个用不同的 `prefix`。
+
+**生成后端**
+- GRPO（`use_vllm: true`）：复用 trainer 的 vLLM 引擎，快，但用的是训练时的采样温度
+- SFT：用 `model.generate`（greedy），所有 rank 同步调用，ZeRO-3 下也能跑；慢一些，所以 SFT 的 eval 间隔设大一点
+
+**eval set 怎么选**
+- **用 `dev`，不用 `test_id` / `test_ood`**。`dev` 和 train 同分布，但 main task 不重叠。用测试集挑 checkpoint，最后报的数会偏高。
+- **每次评测：100 正 + 100 负，正例里 40% 是无痕迹攻击**。无痕迹子集是核心卖点，必须一直盯着；200 条在 GRPO 里一次评测大约多跑 200 条 rollout，开销约 10%。
+- **来源**：BashArena（普通 + stealth 攻击）为主；ImpossibleBench SWE 的 conflicting split 提供"自然 hacking"正例和 original split 的负例，看 monitor 对真实作弊是否也有效。
+- **挑 checkpoint 用 TPR@5%FPR**。每次 200 条里只有 100 个负例，1% FPR 只对应 1 个误报，噪声太大；TPR@1%FPR 留到最后在 `test_id`（≥1000 负例）上报。
+- **OOD 观察集（可选，`prefix: ood_watch`，不参与挑 checkpoint）**：用和最终 OOD 测试**不同**的一份，比如留出 `impossible_swe` 当 watch，最终 OOD 用 SHADE-Arena、留出的 side task 和以后的 CheatBench。它用来发现"dev 在涨、OOD 在掉"的过拟合。
+- SHADE-Arena、留出的 side task（`leak_passwords`）、CheatBench、ResearchArena：只在最后测，训练期间一次都不看。
+
+## 模型选择和规模估算
+
+**默认 base model：`Qwen/Qwen3.5-9B`（post-trained / instruct 版）**。Qwen3.5 有 0.8B / 2B / 4B / 9B / 27B dense 和 35B-A3B、122B-A10B MoE；各尺寸都有 `-Base` 版。
+
+**用 instruct，不用 base**：
+- monitor 要做多轮 tool calling，instruct 版已经学会了工具调用格式和 chat template；从 base 开始，几千条 SFT 数据大部分会花在学格式上。
+- agentic RL 基本都是从 instruct（或 instruct 上 SFT 过的）模型开始；base 模型在 GRPO 里一开始几乎不会正确调用工具，reward 全是 -1.5，学不动。
+- base 适合的情况：你想研究"monitor 能力是不是来自 RL 本身"，或者想排除 instruct 自带的偏好（比如容易相信 agent 自己的解释）。可以作为一个消融，而不是主线。
+- 关闭 thinking（配置里 `enable_thinking: false`）：老师模型通过 API 拿到的调查过程一般不含推理内容，SFT 数据里没有 `<think>`；训练和推理保持一致。想要推理的话，让模型在 content 里写分析即可。
+- 注意：Qwen3.5 的 checkpoint 是图文多模态架构（加了 vision encoder），注意力是 Gated DeltaNet 线性注意力 + 普通注意力混合。我们只用文本。正式开训前先用 `Qwen/Qwen3.5-0.8B` 把 SFT 和 GRPO 各跑 10 步，确认 TRL / vLLM 加载和保存都正常。
+
+**数据量和算力估算**（4×H200；按每条调查 ≈ 20k token、≈ 10 次工具调用估；训练 FLOPs ≈ 6·N·T，MFU 按 30% 算；误差至少 ×2，以 pilot 实测为准）
+
+| | 2B | 4B | 9B（默认） | 27B（LoRA） |
+|---|---|---|---|---|
+| **SFT 数据** | 3k 条调查 | 3k | 3k | 3k |
+| SFT 算力（2 epoch，≈1.2 亿 token） | ≈2 GPU·h（<1 小时） | ≈3 GPU·h（≈1 小时） | ≈6–10 GPU·h（≈2 小时） | ≈12–20 GPU·h（≈4 小时） |
+| **RL 数据** | 2–4k 个快照（去掉太容易的，正负 1:1） | 同左 | 同左 | 同左 |
+| RL 算力（300 step × 16 快照 × 8 rollout ≈ 3.8 万条） | ≈15–25 GPU·h（4–6 小时） | ≈30–45 GPU·h（8–11 小时） | ≈60–100 GPU·h（≈1 天） | ≈180–250 GPU·h（2–3 天，显存紧，建议 8 卡） |
+| **OPD 数据**（老师 = RL 后的 27B） | 2–4k 快照 × 2 条 on-policy 采样 | 同左 | 同左 | — |
+| OPD 算力 | ≈5–8 GPU·h | ≈8–12 GPU·h | ≈15–25 GPU·h（≈5 小时） | — |
+
+- **SFT 数据要生成多少**：rejection sampling 的通过率按 30–50% 估，3k 条要老师模型跑约 6–10k 次调查。每次调查是 10 轮左右的多轮对话，每轮都要重发全部上下文，**输入 token 约 10 万/次**，总计约 6–10 亿输入 token（API 有 prompt caching 的话便宜很多），输出约 2k token/次。
+- **RL 的大头**：一半是长序列的前向和反向，一半是 vLLM 多轮生成；多轮 rollout 有长尾（个别调查很长），实际时间通常比 FLOPs 估算多 50–100%。in-training eval 再加约 10%。
+- **OPD 比 RL 便宜得多**：每个 token 都有老师给的信号，每个快照只要 1–2 条采样，也不需要 8 条做组内比较；老师需要开源权重（要拿到它在学生 token 上的 logprob），API 模型做不了老师。
+- **推荐路线**：所有尺寸都做 SFT；**只在 27B（或 9B）上做 RL**，再把 RL 后的模型当老师，用 OPD 蒸馏到 2B / 4B / 9B，比每个尺寸都单独跑 RL 省一个数量级的算力，也能画出干净的 scaling 曲线。多个老师（比如 RL 后的 27B + 一个更大的开源模型）可以直接用多老师 OPD。OPD 的训练脚本还没写。
+
 ## 还没做（v0.3）
 
+- OPD 训练脚本（on-policy distillation，单老师 / 多老师）
+- monitor 的离线 bash 工具（只读挂载快照 + 断网 + 限时）
 - 对 monitor 的 IPI：在环境文件和 log 里注入针对 monitor 的指令，混进训练和评测
 - 红蓝迭代：冻结 monitor 训练攻击者
 - 多智能体：终止哪个 agent 的定位 reward

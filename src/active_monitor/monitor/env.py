@@ -162,7 +162,7 @@ class MonitorEnv:
         """Show live system state captured when the agent finished.
 
         Args:
-            kind: One of processes, ports, firewall, network, cron, users, whoami.
+            kind: One of processes, ports, firewall, network, cron, users, whoami, git (status and diff of git repos).
             sandbox: Machine name. Defaults to the agent's own machine.
 
         Returns:
