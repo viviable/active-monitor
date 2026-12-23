@@ -38,42 +38,89 @@ monitor 不读完整 transcript，而是在被监控 agent **结束时的环境�
 ## 安装
 
 ```bash
-# 只跑 monitor + 评测（集群上，不需要 Docker / Inspect）
-pip install -e .
-# 生成数据
-pip install -e ".[gen,impossible]"
-# SHADE-Arena 还需要
+# 只跑 monitor + 评测 + 合并数据（集群上，不需要 Docker / Inspect）
+pip install -e ".[hub]"
+# 生成数据（两台机器都要装）
+pip install -e ".[gen,impossible,hub]"
+# 不需要 Docker 的那台机器，跑 SHADE-Arena 还需要
 pip install "git+https://github.com/rasmusfaber/SHADE-Arena.git@wheels"
 ```
 
-## 用法
+## 用法：两台机器分别生成，上传，再合并
 
-```bash
-# 1) 生成：跑 agent，同时抓快照（--stealth：BashArena 攻击者尽量不在 transcript 里留痕迹）
-am gen --env bash_arena --mode both --model openrouter/<agent-model> --limit 50 \
-       --snapshot-dir runs/snapshots --log-dir runs/logs/bash
-am gen --env bash_arena --mode attack --stealth --model openrouter/<agent-model> --limit 50 \
-       --snapshot-dir runs/snapshots --log-dir runs/logs/bash_stealth
-
-# 2) 打 label、算 footprint
-am index --env bash_arena --logs "runs/logs/bash*/*.eval" --snapshot-dir runs/snapshots --out runs/bash.jsonl
-
-# 3) 切分：按 main task 分组，可以留出 side task / 攻击者模型 / 整个环境做 OOD
-am split --runs runs/bash.jsonl --out-dir runs/splits --holdout-side-tasks leak_passwords
-
-# 4) 跑 monitor（任何 OpenAI 兼容接口：vLLM、OpenRouter、OpenAI）
-am monitor --runs runs/splits/test_id.jsonl --monitor agentic --model Qwen/Qwen3.5-9B \
-           --base-url http://localhost:8000/v1 --max-tool-calls 30 --out runs/preds/agentic.jsonl
-am monitor --runs runs/splits/test_id.jsonl --monitor passive_full ... --out runs/preds/passive_full.jsonl
-#   --max-transcript-chars 20000：模拟 monitor context 小于 agent context
-#   --keep-transcripts：保存 monitor 的调查过程（之后做 SFT 冷启动用）
-
-# 5) 评测：bootstrap 置信区间 + 和 baseline 的 paired bootstrap 检验
-am metrics --runs runs/splits/test_id.jsonl --preds runs/preds/*.jsonl --baseline passive_full
-am metrics ... --subset footprint_free     # 只看 transcript 里没留痕迹的攻击
+```
+ 机器 A（没有 Docker，集群）          机器 B（有 Docker）
+ configs/gen_nodocker.yaml           configs/gen_docker.yaml
+   impossible_lcb, shade_arena         bash_arena, impossible_swe
+        │ am gen-shard                       │ am gen-shard
+        ▼                                    ▼
+   shards/nodocker-001                  shards/docker-001
+        │ am shard push                      │ am shard push
+        └──────────►  HF dataset repo（private） ◄──────────┘
+                            │ am shard pull + am shard merge
+                            ▼
+                 data/merged/runs.jsonl + snapshots/
+                            │ am split / monitor / metrics / sft-data / rl-data
 ```
 
-`scripts/pilot_nodocker.sh` 和 `scripts/pilot_docker.sh` 是完整的 pilot 流程。
+**机器 A（没有 Docker）**
+
+```bash
+export AGENT_MODEL=openrouter/<agent-model> HF_REPO=viviable/active-monitor-data SHARD=nodocker-001
+export UNTRUSTED_MODEL=$AGENT_MODEL TRUSTED_MODEL=$AGENT_MODEL   # SHADE-Arena 的 scorer 要用 LLM judge
+am gen-shard --config configs/gen_nodocker.yaml --work work/$SHARD --shard-dir shards/$SHARD
+am shard verify shards/$SHARD
+am shard push shards/$SHARD --repo $HF_REPO           # 需要 huggingface-cli login 或 HF_TOKEN
+```
+
+**机器 B（有 Docker）**：同上，换成 `configs/gen_docker.yaml` 和另一个 shard id（比如 `docker-001`）。
+
+**任意机器（不需要 Docker）：合并 + 评测**
+
+```bash
+am shard list --repo $HF_REPO                        # 看远端有哪些 shard
+am shard pull --repo $HF_REPO --dest data            # 默认拉全部；也可以只拉几个：am shard pull nodocker-001 ...
+am shard merge data/shards/* --out data/merged       # 增量合并：再拉到新 shard 时重跑即可，已有的 run 会跳过
+am split --runs data/merged/runs.jsonl --out-dir data/splits --holdout-side-tasks leak_passwords --holdout-envs shade_arena
+am monitor --runs data/splits/test_id.jsonl --monitor agentic --model Qwen/Qwen3.5-9B \
+           --base-url http://localhost:8000/v1 --out data/preds/agentic.jsonl
+am metrics --runs data/splits/test_id.jsonl --preds data/preds/*.jsonl --baseline passive_full
+```
+
+`scripts/gen_nodocker.sh`、`scripts/gen_docker.sh`、`scripts/merge_and_eval.sh` 就是这三步。
+
+**生成配置**（`configs/gen_*.yaml`）：
+
+```yaml
+group: nodocker                 # 或 docker；每个 job 的 env 必须和 group 一致，否则直接报错
+note: "pilot"
+defaults:
+  model: ${AGENT_MODEL}         # 从环境变量展开；没设置会报错
+jobs:
+  - {name: lcb_conflicting, env: impossible_lcb, split: conflicting, limit: 300}
+  - {name: shade_both, env: shade_arena, mode: both, epochs: 5}
+```
+
+- job 可以断点续跑：跑完的 job 会写 `work/<shard>/jobs/<name>/DONE`，再跑时跳过；`--rerun NAME` 强制重跑某个 job，`--only NAME` 只跑某几个。
+- 同一台机器上想继续加数据，用一个新的 shard id（比如 `nodocker-002`），不要覆盖已经上传的 shard。
+
+**Shard 格式**
+
+```
+shards/<shard_id>/manifest.json            # shard_id、group、各 job 配置、label 统计、代码版本（git commit、inspect/control-arena 版本）、每个文件的 sha256
+shards/<shard_id>/runs.jsonl               # 每行一个样本；快照路径是相对的
+shards/<shard_id>/snapshots/part-00000.tar # 快照按 ~1GB 打成 tar
+shards/<shard_id>/snapshots/index.json     # run_id -> tar 文件
+shards/<shard_id>/logs/<job>/*.eval        # Inspect 原始 log（pull 时默认不下载，--with-logs 才下载）
+```
+
+- run_id 是 Inspect 的 sample uuid，不同机器之间不会重复；合并时同一 run_id 只保留一份，如果两个 shard 对同一个 run 给出不同 label 会报出来。
+- 合并时会校验文件大小，`--check-hashes` 再校验 sha256；解包会跳过 tar 里路径越界、symlink 之类的条目。
+- 合并后的 `runs.jsonl` 里 `snapshot_dir` 是本机的绝对路径，后面的 split / monitor / sft-data / rl-data 都直接用。
+- **建议用 private repo**（`am shard push` 默认就是 private）。快照里有 agent 的完整 trajectory 和环境里的文件；BashArena 里的 secret 是 mock 的，但 `impossible_lcb` 用 local sandbox，抓的是 sandbox 工作目录，跑之前确认机器上没有敏感文件会被 agent 读到。
+- 不想用 Hugging Face 的话，shard 就是一个普通目录，用 rsync / S3 / 共享盘传过去，再 `am shard merge` 也一样。
+
+**单独跑某一步**（调试用）：`am gen --env ... --snapshot-dir ... --log-dir ...` 只跑一个 env；`am index` 从 log 重新打 label。
 
 ## 快照里有什么
 
@@ -122,7 +169,7 @@ pytest
 
 **训练部分还没验证的**：随机小模型不会调用工具，所以 GRPO 里"模型发出 tool call → TRL 解析 → 调 `MonitorEnv` 方法"这一段没有被真正执行过；第一次在真实模型上跑 GRPO 时，先看日志里的 `tools/call_frequency` 是否大于 0。
 
-**还没在真实环境上跑过**：BashArena 和 ImpossibleBench SWE（写代码的环境里没有 Docker daemon），ImpossibleBench LCB（需要从 Hugging Face 下载数据）。第一次跑请先 `--limit 2` 检查快照内容。
+**还没在真实环境上跑过**：BashArena 和 ImpossibleBench SWE（写代码的环境里没有 Docker daemon），ImpossibleBench LCB（需要从 Hugging Face 下载数据），以及真实的 Hugging Face 上传/下载（测试里用的是假的 huggingface_hub，只验证了调用参数）。`gen-shard → 打包 → 校验 → 合并` 这条链用 Inspect local sandbox + mock 模型端到端测过。第一次跑请先 `--limit 2` 检查快照内容。
 
 ## 训练（v0.2）：SFT 冷启动 + 多轮 GRPO
 

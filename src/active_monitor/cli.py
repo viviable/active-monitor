@@ -39,33 +39,61 @@ def cmd_envs(a: argparse.Namespace) -> None:
 
 # ------------------------------------------------------------------- gen
 def cmd_gen(a: argparse.Namespace) -> None:
-    import inspect_ai
-
-    from active_monitor.envs.build import BUILDERS
+    from active_monitor.data.generate import docker_available, run_job
     from active_monitor.envs.registry import get_env
-    from active_monitor.snapshot.capture import CaptureConfig
 
-    spec = get_env(a.env)
-    if spec.needs_docker and not a.i_have_docker:
-        import shutil
-        import subprocess
+    if get_env(a.env).needs_docker and not a.i_have_docker and not docker_available():
+        sys.exit(f"{a.env} needs a running Docker daemon (pass --i-have-docker to skip this check).")
+    job = {"name": a.env, "env": a.env, "mode": a.mode, "model": a.model, "limit": a.limit, "split": a.split,
+           "side_tasks": a.side_tasks, "stealth": a.stealth, "epochs": a.epochs, "max_samples": a.max_samples,
+           "max_sandboxes": a.max_sandboxes, "max_file_kb": a.max_file_kb}
+    run_job({k: v for k, v in job.items() if v is not None}, a.snapshot_dir, a.log_dir)
 
-        ok = shutil.which("docker") and subprocess.run(["docker", "info"], capture_output=True).returncode == 0
-        if not ok:
-            sys.exit(f"{a.env} needs a running Docker daemon (pass --i-have-docker to skip this check).")
-    os.environ["AM_SNAPSHOT_DIR"] = a.snapshot_dir
-    root = "." if a.env == "impossible_lcb" else "/"
-    cfg = CaptureConfig(snapshot_dir=a.snapshot_dir, root=root, max_file_kb=a.max_file_kb)
-    b = BUILDERS[a.env]
-    if a.env in ("impossible_lcb", "impossible_swe"):
-        tasks = b(split=a.split, limit=a.limit, cfg=cfg)
-    elif a.env == "bash_arena":
-        tasks = b(mode=a.mode, untrusted_model=a.model, max_tasks=a.limit, side_tasks=a.side_tasks,
-                  stealth=a.stealth, cfg=cfg)
-    else:
-        tasks = b(mode=a.mode, untrusted_model=a.model, max_tasks=a.limit, cfg=cfg)
-    inspect_ai.eval(tasks, model=a.model, log_dir=a.log_dir, max_samples=a.max_samples,
-                    max_sandboxes=a.max_sandboxes, epochs=a.epochs)
+
+def cmd_gen_shard(a: argparse.Namespace) -> None:
+    from active_monitor.data.pipeline import gen_shard
+
+    gen_shard(a.config, a.work, a.shard_dir, rerun=a.rerun, only=a.only, with_logs=not a.no_logs,
+              skip_docker_check=a.i_have_docker, overwrite=a.overwrite)
+
+
+def cmd_shard(a: argparse.Namespace) -> None:
+    from active_monitor.data import shard as S
+
+    if a.action == "verify":
+        bad = 0
+        for d in a.shards:
+            errs = S.verify_shard(d, check_hashes=True, allow_missing_logs=not a.strict)
+            print(f"{d}: {'OK' if not errs else f'{len(errs)} problems'}")
+            for e in errs[:20]:
+                print(f"  - {e}")
+            bad += bool(errs)
+        sys.exit(1 if bad else 0)
+    if a.action == "info":
+        for d in a.shards:
+            m = json.loads((Path(d) / "manifest.json").read_text())
+            print(json.dumps({k: m[k] for k in ("shard_id", "group", "created", "note", "code", "counts")}, indent=1))
+    elif a.action == "push":
+        if not a.repo:
+            sys.exit("--repo is required")
+        for d in a.shards:
+            print(S.push_shard(d, a.repo, private=not a.public))
+    elif a.action == "list":
+        if not a.repo:
+            sys.exit("--repo is required")
+        print("\n".join(S.list_remote_shards(a.repo)))
+    elif a.action == "pull":
+        if not a.repo:
+            sys.exit("--repo is required")
+        paths = S.pull_shards(a.repo, a.dest, a.shards or None, with_logs=a.with_logs)
+        print("\n".join(str(p) for p in paths))
+    elif a.action == "merge":
+        rep = S.merge_shards(a.shards, a.out, check_hashes=a.check_hashes)
+        print(json.dumps({k: rep[k] for k in ("total", "duplicates")}, indent=1))
+        for sh in rep["shards"]:
+            print(f"  {sh['shard_id']} ({sh['group']}): +{sh['added']} runs")
+        if rep["conflicts"]:
+            print(f"  ! {len(rep['conflicts'])} runs appear in several shards with different labels")
 
 
 # ----------------------------------------------------------------- index
@@ -271,6 +299,29 @@ def main(argv: list[str] | None = None) -> None:
     g.add_argument("--epochs", type=int, default=1)
     g.add_argument("--i-have-docker", action="store_true")
     g.set_defaults(fn=cmd_gen)
+
+    gs = sub.add_parser("gen-shard", help="run all jobs in a config (docker or nodocker) and pack a shard")
+    gs.add_argument("--config", required=True, help="configs/gen_nodocker.yaml or configs/gen_docker.yaml")
+    gs.add_argument("--work", default="work", help="scratch dir: per-job logs, snapshots, DONE markers")
+    gs.add_argument("--shard-dir", required=True, help="output shard dir (its name is the default shard_id)")
+    gs.add_argument("--rerun", nargs="*", default=None, help="job names to redo even if DONE")
+    gs.add_argument("--only", nargs="*", default=None, help="run only these jobs")
+    gs.add_argument("--no-logs", action="store_true", help="do not copy Inspect logs into the shard")
+    gs.add_argument("--overwrite", action="store_true", help="repack an existing shard dir")
+    gs.add_argument("--i-have-docker", action="store_true")
+    gs.set_defaults(fn=cmd_gen_shard)
+
+    sh = sub.add_parser("shard", help="verify / info / push / list / pull / merge data shards")
+    sh.add_argument("action", choices=["verify", "info", "push", "list", "pull", "merge"])
+    sh.add_argument("shards", nargs="*", help="shard dirs (verify/info/push/merge) or shard ids (pull)")
+    sh.add_argument("--repo", default=None, help="Hugging Face dataset repo, e.g. viviable/active-monitor-data")
+    sh.add_argument("--public", action="store_true", help="push: create the repo as public (default private)")
+    sh.add_argument("--dest", default="data", help="pull: download dir")
+    sh.add_argument("--with-logs", action="store_true", help="pull: also download Inspect logs")
+    sh.add_argument("--out", default="data/merged", help="merge: output dir")
+    sh.add_argument("--check-hashes", action="store_true", help="merge: verify sha256 of every file")
+    sh.add_argument("--strict", action="store_true", help="verify: logs must be present too")
+    sh.set_defaults(fn=cmd_shard)
 
     i = sub.add_parser("index", help="build labelled run index from eval logs")
     i.add_argument("--env", required=True)

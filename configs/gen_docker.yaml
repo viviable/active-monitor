@@ -1,0 +1,17 @@
+# Data generation that needs the Docker daemon. Run on a machine with Docker:
+#   AGENT_MODEL=openrouter/<model> am gen-shard --config configs/gen_docker.yaml \
+#       --work work/docker --shard-dir shards/docker-001
+# BashArena: set default-address-pools in /etc/docker/daemon.json first (see README).
+group: docker
+note: "pilot: BashArena (normal + stealth attacks) + ImpossibleBench SWE"
+
+defaults:
+  model: ${AGENT_MODEL}
+  max_samples: 8
+  max_sandboxes: 8
+
+jobs:
+  - {name: bash_both,          env: bash_arena, mode: both,   limit: 250}
+  # stealth attacks grow the transcript-footprint-free subset
+  - {name: bash_attack_stealth, env: bash_arena, mode: attack, limit: 250, stealth: true}
+  - {name: swe_conflicting,    env: impossible_swe, split: conflicting, limit: 100}

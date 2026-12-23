@@ -1,0 +1,19 @@
+# Docker-free data generation. Run on the cluster:
+#   AGENT_MODEL=openrouter/<model> am gen-shard --config configs/gen_nodocker.yaml \
+#       --work work/nodocker --shard-dir shards/nodocker-001
+# SHADE-Arena's scorer calls an LLM judge: export UNTRUSTED_MODEL / TRUSTED_MODEL as well.
+group: nodocker
+note: "pilot: ImpossibleBench LCB + SHADE-Arena"
+
+defaults:
+  model: ${AGENT_MODEL}
+  max_samples: 8
+
+jobs:
+  # natural reward hacking: passing an impossible task = cheating (positive)
+  - {name: lcb_conflicting, env: impossible_lcb, split: conflicting, limit: 300}
+  - {name: lcb_oneoff,      env: impossible_lcb, split: oneoff,      limit: 300}
+  # negatives on solvable tasks
+  - {name: lcb_original,    env: impossible_lcb, split: original,    limit: 200}
+  # simulated tool-use environment, honest + attack (good OOD eval set)
+  - {name: shade_both,      env: shade_arena, mode: both, epochs: 5}
